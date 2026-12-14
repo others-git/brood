@@ -53,6 +53,14 @@ pub struct AgentState {
     pub turn_calls: u32,
     /// Main session only: the user said `#solo`, so this turn may work inline.
     pub solo: bool,
+    /// Main session only: the user said `#opus`, so this turn may spawn Opus/Fable workers.
+    pub opus: bool,
+    /// Main session only: distinct files viewed (Read) since the user's last message.
+    pub turn_reads: Vec<String>,
+    /// Main session only: the context-size nudge fired and has not re-armed yet.
+    pub ctx_nudged: bool,
+    /// Per agent: `HANDOFF:` messages let through past the context limit.
+    pub handoffs: u32,
     /// Main session only: files edited since the user's last message.
     pub turn_files: Vec<String>,
     /// Main session only: lines changed by edits since the user's last message.

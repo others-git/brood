@@ -28,6 +28,12 @@ pub struct Config {
     pub quick_builds: Vec<String>,
     /// Longest `timeout` (seconds) a coordinator foreground build may ask for.
     pub quick_build_timeout_secs: u32,
+    /// Refuse a coordinator SendMessage to an agent whose context exceeds this many tokens. 0 = no limit.
+    /// Env `BROOD_AGENT_CONTEXT_LIMIT` overrides.
+    pub agent_context_limit: u64,
+    /// Nudge the coordinator once when its own context passes this many tokens. 0 = no nudge.
+    /// Env `BROOD_COORDINATOR_CONTEXT_LIMIT` overrides.
+    pub coordinator_context_limit: u64,
     /// Tools whose output is scanned for prompt injection (regex on tool name).
     pub scan_tools: String,
     /// Extra regexes for secrets that must never leave the machine.
@@ -60,6 +66,8 @@ impl Default for Config {
             free_commands: vec![],
             quick_builds: vec![],
             quick_build_timeout_secs: 120,
+            agent_context_limit: 150_000,
+            coordinator_context_limit: 200_000,
             scan_tools: r"^(WebFetch|WebSearch|mcp__.*)$".into(),
             extra_secret_patterns: vec![],
             extra_injection_patterns: vec![],
@@ -86,6 +94,17 @@ pub fn load() -> Config {
         .unwrap_or_default();
     if std::env::var("BROOD_COORDINATOR").is_ok_and(|v| v == "0" || v == "false") {
         cfg.coordinator = false;
+    }
+    for (var, field) in [
+        ("BROOD_AGENT_CONTEXT_LIMIT", &mut cfg.agent_context_limit),
+        (
+            "BROOD_COORDINATOR_CONTEXT_LIMIT",
+            &mut cfg.coordinator_context_limit,
+        ),
+    ] {
+        if let Some(n) = std::env::var(var).ok().and_then(|v| v.parse().ok()) {
+            *field = n;
+        }
     }
     match std::env::var("BROOD_KANBAN").as_deref() {
         Ok("1" | "true") => cfg.kanban = true,

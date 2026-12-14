@@ -10,6 +10,8 @@ mod kanban;
 mod merge;
 mod procs;
 mod state;
+mod tags;
+mod transcript;
 
 use clap::{Parser, Subcommand};
 

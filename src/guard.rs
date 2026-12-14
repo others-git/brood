@@ -284,13 +284,13 @@ pub fn brood_merge_only(cmd: &str) -> bool {
     cmds.iter().any(is_bm) && cmds.iter().all(|w| is_bm(w) || git_args(w).is_some())
 }
 
-/// Whether every simple command in `cmd` is `git ...` or matches one of `free`.
+/// Whether every simple command in `cmd` is `git ...`, `cd` or matches one of `free`.
 pub fn all_free(cmd: &str, free: &[Regex]) -> bool {
     let cmds = simple_commands(cmd);
     !cmds.is_empty()
-        && cmds
-            .iter()
-            .all(|w| git_args(w).is_some() || free.iter().any(|r| r.is_match(&w.join(" "))))
+        && cmds.iter().all(|w| {
+            git_args(w).is_some() || w[0] == "cd" || free.iter().any(|r| r.is_match(&w.join(" ")))
+        })
 }
 
 static MERGE_FAILED: LazyLock<Regex> = LazyLock::new(|| {

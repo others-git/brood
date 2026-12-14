@@ -24,17 +24,24 @@ Per user message, coordinator only. Memory, plans and scratchpad paths, git-only
 
 | Trigger | Threshold | Result |
 |---|---|---|
-| Work tool calls | `main_tool_budget` (3) | Soft nudge |
+| Work tool calls (reading a file is not one) | `main_tool_budget` (3) | Soft nudge |
+| Distinct files read | 6 | Soft nudge |
 | Distinct files edited | 3 | Soft nudge |
 | Lines in one edit | `trivial_edit_lines` (30) | Soft nudge |
 | Work tool calls | `firm_nudge_after` (8) | Firm nudge |
+| Coordinator context size | `coordinator_context_limit` (200000 tokens) | Nudge once on crossing; re-armed after it drops (suggests `/compact` or a fresh session with a handoff file) |
 | Foreground build or replay (`cargo build`, `make`, `npm run build`) | always | Refused: use `run_in_background` |
-| `general-purpose` agent without `model` | always | Refused: set `model` |
+| `general-purpose` agent without `model` (`inherit` counts as none) | always | Refused: set `model` |
+| `brood:implementer`, `brood:researcher`, `general-purpose` or `claude` with `model` Opus or Fable; `model: inherit` on the two workers | unless the user's message has `#opus` | Refused. Coordinator and subagents alike; a reason does not unlock it. `brood:reviewer` unrestricted |
+| `name` on `brood:implementer`, `brood:researcher`, `brood:reviewer` | always | Refused: named agents become idle teammates |
+| SendMessage from the coordinator to an agent over `agent_context_limit` (150000 tokens) | limit | Refused: write a handoff file, spawn a fresh agent with its path |
 
 Tests and checks (`cargo test`, `pytest`, `go test`, `npm test`, `cargo check`, `clippy`) run inline.
 
 - **Quick builds:** a foreground compile-only build is allowed after a small edit this turn (at most `trivial_edit_lines` lines, 2 files) with Bash `timeout` at most `quick_build_timeout_secs`. `quick_builds` regexes are allowed anytime, replays included.
-- **`#solo`** in a message silences all nudges and refusals.
+- **SendMessage exceptions:** a message starting with `HANDOFF:` gets through (at most 2 per agent), as do structured messages (shutdown requests), `main`, other sessions, and recipients brood can't find or measure. Recipients are matched by agent id or teammate name; the size is the last assistant turn's input plus cache tokens in the agent's transcript. TaskStop is never touched.
+- **`#solo`** in a message silences the delegation nudges and the build and replay refusals. **`#opus`** allows Opus and Fable workers for that message. Both count only in text the user typed: tags inside `<system-reminder>`, `<task-notification>`, `<cross-session-message>`, `<agent-message>`, `<teammate-message>` or `<pasted_content>` blocks (an unclosed block hides the rest) are ignored, and the tag must be a whole word.
+- Plain `git` commands, `cd`, and `brood merge` never count toward the nudges.
 
 ## Cleanup
 
@@ -115,6 +122,8 @@ Set `kanban = true` or `BROOD_KANBAN=1`. Cards are files `<project>/kanban/<colu
 | `main_tool_budget` | `3` | Calls before soft nudge |
 | `trivial_edit_lines` | `30` | Edit lines before nudge; quick-build edit limit |
 | `firm_nudge_after` | `8` | Calls before firm nudge |
+| `agent_context_limit` | `150000` | Tokens above which SendMessage to an agent is refused; `0` = no limit |
+| `coordinator_context_limit` | `200000` | Tokens above which the coordinator is nudged once; `0` = off |
 | `quick_build_timeout_secs` | `120` | Max Bash timeout for a quick build |
 | `quick_builds` | `[]` | Regexes always allowed as builds |
 | `free_commands` | `[]` | Regexes for uncounted commands |
@@ -126,7 +135,7 @@ Set `kanban = true` or `BROOD_KANBAN=1`. Cards are files `<project>/kanban/<colu
 | `kanban_columns` | `["backlog","ready","in-progress","review","done"]` | Board columns |
 | `kanban_push` | `false` | Push sent cards as channel events |
 
-Env: `BROOD_COORDINATOR=0`, `BROOD_KANBAN=1|0`, `BROOD_KANBAN_PORT`, `BROOD_DATA_DIR`, `BROOD_DEBUG=1`.
+Env: `BROOD_COORDINATOR=0`, `BROOD_KANBAN=1|0`, `BROOD_KANBAN_PORT`, `BROOD_AGENT_CONTEXT_LIMIT`, `BROOD_COORDINATOR_CONTEXT_LIMIT`, `BROOD_DATA_DIR`, `BROOD_DEBUG=1`.
 
 ## Notes
 

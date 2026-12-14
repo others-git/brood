@@ -1,7 +1,7 @@
 //! `brood hook`: one entry point for every hook event the plugin registers.
 //! Reads the event JSON on stdin, prints a hook response (or nothing) on stdout.
 
-use crate::{config, guard, kanban, procs, state};
+use crate::{config, guard, kanban, procs, state, tags, transcript};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -136,16 +136,32 @@ fn pre_tool(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -> Opt
         // expensive) model; make the coordinator choose a brood agent or a model.
         "Agent" | "Task" if agent == COORDINATOR && cfg.coordinator => {
             let kind = input["subagent_type"].as_str().unwrap_or("general-purpose");
-            let has_model = input["model"].as_str().is_some_and(|m| !m.is_empty());
+            let model = input["model"].as_str().unwrap_or_default().trim();
+            let has_model = !model.is_empty() && !model.eq_ignore_ascii_case("inherit");
             if matches!(kind, "general-purpose" | "claude") && !has_model {
                 return deny("pick a brood agent: brood:researcher (lookups), brood:implementer (code, docs, proposals), brood:reviewer (review, debugging). If none fits, spawn general-purpose with `model` set explicitly (e.g. sonnet or haiku); without one it inherits this session's model.".into());
             }
-            None
+            if let Some(r) = name_denial(kind, input) {
+                return deny(r);
+            }
+            let opus = state::load_agent(session, COORDINATOR).opus;
+            model_denial(kind, model, opus).and_then(deny)
+        }
+        "SendMessage" if agent == COORDINATOR && cfg.coordinator => {
+            send_message_denial(cfg, ev, session).and_then(deny)
         }
         // The main session may background agents; it has a user to stay responsive for.
         "Agent" | "Task" if agent != COORDINATOR => {
             if input["run_in_background"].as_bool() == Some(true) {
                 return deny("subagents must spawn helpers in the foreground, so you get their results before you hand back. Put several Agent calls in one message to run them in parallel.".into());
+            }
+            if cfg.coordinator {
+                let kind = input["subagent_type"].as_str().unwrap_or("general-purpose");
+                let model = input["model"].as_str().unwrap_or_default().trim();
+                let opus = state::load_agent(session, COORDINATOR).opus;
+                if let Some(r) = model_denial(kind, model, opus) {
+                    return deny(r);
+                }
             }
             let mut st = state::load_agent(session, agent);
             if cfg.max_helpers > 0 && st.helpers_spawned >= cfg.max_helpers {
@@ -256,6 +272,125 @@ fn pre_tool(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -> Opt
     }
 }
 
+/// Agents whose spawn must not use Opus or Fable unless the user typed `#opus`.
+fn model_denial(kind: &str, model: &str, opus: bool) -> Option<String> {
+    let worker = matches!(kind, "brood:implementer" | "brood:researcher");
+    if opus || !(worker || matches!(kind, "general-purpose" | "claude")) {
+        return None;
+    }
+    let m = model.to_ascii_lowercase();
+    // `inherit` means no model for general-purpose/claude (refused elsewhere), but for a
+    // worker it overrides the agent's own cheap model with the session's.
+    if !(m.contains("opus") || m.contains("fable") || (worker && m == "inherit")) {
+        return None;
+    }
+    let cheaper = match kind {
+        "brood:researcher" => "omit `model` (the researcher runs on Haiku)",
+        "brood:implementer" => "omit `model` (the implementer runs on Sonnet)",
+        _ => "set `model` to sonnet or haiku",
+    };
+    Some(format!(
+        "{kind} with model `{model}` is refused: Opus and Fable cost far more than the task needs. Cheaper choice: {cheaper}. Only the user can allow it, by typing `#opus` in their own message; a reason from you does not unlock it. If the work needs deeper review, use brood:reviewer, or ask the user."
+    ))
+}
+
+/// Named agents become teammates: they stay idle instead of ending.
+fn name_denial(kind: &str, input: &Value) -> Option<String> {
+    let named = input["name"].as_str().is_some_and(|n| !n.trim().is_empty());
+    (named && matches!(kind, "brood:implementer" | "brood:researcher" | "brood:reviewer")).then(|| {
+        format!("a `name` on {kind} is refused: a named agent becomes a teammate that stays idle instead of ending when its work is done. Spawn it again without `name`. To continue its work, spawn a fresh agent and pass what it needs in the brief.")
+    })
+}
+
+/// `HANDOFF:` messages let through to an over-limit agent, per agent.
+const MAX_HANDOFFS: u32 = 2;
+
+/// The transcript and state key of the agent `to` names (an agent id, or a teammate
+/// name), in `dir`. The most recently written transcript wins.
+fn resolve_agent(dir: &std::path::Path, to: &str) -> Option<(String, std::path::PathBuf)> {
+    let to = to.strip_prefix("agent-").unwrap_or(to);
+    let mut best: Option<(std::time::SystemTime, String, std::path::PathBuf)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name
+            .strip_prefix("agent-")
+            .and_then(|n| n.strip_suffix(".jsonl"))
+        else {
+            continue;
+        };
+        let meta_name = std::fs::read_to_string(dir.join(format!("agent-{id}.meta.json")))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|m| m["name"].as_str().map(str::to_owned));
+        if id != to && meta_name.as_deref() != Some(to) {
+            continue;
+        }
+        let Ok(mtime) = e.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|b| mtime > b.0) {
+            best = Some((mtime, id.to_owned(), e.path()));
+        }
+    }
+    best.map(|(_, id, path)| (id, path))
+}
+
+/// Refuse a message to an agent whose context is past `agent_context_limit`: every
+/// message re-reads that whole context. Allows when anything can't be resolved or read.
+fn send_message_denial(cfg: &config::Config, ev: &Value, session: &str) -> Option<String> {
+    let input = &ev["tool_input"];
+    let to = input["to"].as_str()?.trim();
+    // A structured message (shutdown request, ...) is not a string: always let it through.
+    let msg = input["message"].as_str()?;
+    if cfg.agent_context_limit == 0 || to.is_empty() || to == "main" {
+        return None;
+    }
+    let (key, file) = resolve_agent(&subagents_dir(ev["transcript_path"].as_str()?), to)?;
+    let ctx = transcript::last_usage(file)?.context;
+    if ctx <= cfg.agent_context_limit {
+        return None;
+    }
+    let mut st = state::load_agent(session, &key);
+    let handoff = msg.trim_start().starts_with("HANDOFF:");
+    if handoff && st.handoffs < MAX_HANDOFFS {
+        st.handoffs += 1;
+        state::save_agent(session, &key, &st);
+        state::log(
+            session,
+            &format!("handoff {}/{MAX_HANDOFFS} let through to {to}", st.handoffs),
+        );
+        return None;
+    }
+    let tail = if handoff {
+        format!("The {MAX_HANDOFFS} HANDOFF: messages for this agent are used up.")
+    } else {
+        format!(
+            "The one exception: a message starting with `HANDOFF:` is let through (at most {MAX_HANDOFFS} per agent), to tell it to wrap up, write the handoff file and stop."
+        )
+    };
+    Some(format!(
+        "{to}'s context is {ctx} tokens, over the limit of {} (agent_context_limit); each message to it re-reads all of that. Have the agent write a short handoff file (goal, state, decisions, next steps), then spawn a fresh agent with that file's path in its brief. {tail}",
+        cfg.agent_context_limit
+    ))
+}
+
+/// One nudge when the coordinator's own context crosses `coordinator_context_limit`;
+/// re-armed once the size drops back below (after compaction). Caller saves `st`.
+fn context_nudge(cfg: &config::Config, ev: &Value, st: &mut state::AgentState) -> Option<String> {
+    let limit = cfg.coordinator_context_limit;
+    let ctx = transcript::last_usage(ev["transcript_path"].as_str()?)?.context;
+    if limit == 0 || ctx <= limit {
+        st.ctx_nudged = false;
+        return None;
+    }
+    if std::mem::replace(&mut st.ctx_nudged, true) {
+        return None;
+    }
+    Some(format!(
+        "brood: this session's context is {ctx} tokens (limit {limit}, coordinator_context_limit); every turn re-reads it. Suggest the user run /compact, or start a fresh session from a handoff file you write first (goal, state, decisions, next steps)."
+    ))
+}
+
 fn collect_strings(v: &Value, out: &mut String) {
     match v {
         Value::String(s) => {
@@ -275,11 +410,13 @@ fn post_tool(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -> Op
     let mut parts = vec![];
     if agent == COORDINATOR && cfg.coordinator {
         let mut st = state::load_agent(session, COORDINATOR);
-        if !st.solo
-            && let Some(n) = st.pending_nudge.take()
-        {
+        let (was_nudged, was_pending) = (st.ctx_nudged, st.pending_nudge.is_some());
+        if !st.solo {
+            parts.extend(st.pending_nudge.take());
+        }
+        parts.extend(context_nudge(cfg, ev, &mut st));
+        if st.ctx_nudged != was_nudged || st.pending_nudge.is_some() != was_pending {
             state::save_agent(session, COORDINATOR, &st);
-            parts.push(n);
         }
     }
     let bash_cmd = ev["tool_input"]["command"].as_str().unwrap_or_default();
@@ -672,6 +809,9 @@ const WORK_TOOLS: &[&str] = &[
     "WebSearch",
 ];
 
+/// Distinct files viewed in one user message that earn a soft nudge.
+const READ_NUDGE_FILES: usize = 6;
+
 const DELEGATE_HINT: &str = "Hand it to a background subagent (brood:implementer for edits, builds and tests; brood:researcher for lookups) and tell the user it's queued. If the user wants you to do it inline, they can add #solo to their message.";
 
 /// Keep the main session coordinating: deny blocking builds and tests; as work
@@ -694,6 +834,21 @@ fn coordinator_check(cfg: &config::Config, ev: &Value, session: &str) -> Option<
     }
     let mut st = state::load_agent(session, COORDINATOR);
     if st.solo {
+        return None;
+    }
+    // Viewing files is not a sign the work is growing; only reading many is.
+    if tool == "Read" {
+        if !st.turn_reads.iter().any(|f| f == path) {
+            st.turn_reads.push(path.to_owned());
+        }
+        if cfg.main_tool_budget > 0 && st.turn_reads.len() >= READ_NUDGE_FILES && !st.nudged_soft {
+            st.nudged_soft = true;
+            st.pending_nudge = Some(format!(
+                "brood: {} files read this request. If you are exploring, delegate it: a brood:researcher can read and report back in a few lines.",
+                st.turn_reads.len()
+            ));
+        }
+        state::save_agent(session, COORDINATOR, &st);
         return None;
     }
     if tool == "Bash"
@@ -813,10 +968,19 @@ fn user_prompt(cfg: &config::Config, ev: &Value, session: &str) -> Option<Value>
     st.nudged_soft = false;
     st.nudged_firm = false;
     st.pending_nudge = None;
-    st.solo = ev["prompt"].as_str().is_some_and(|p| p.contains("#solo"));
+    st.turn_reads.clear();
+    let prompt = ev["prompt"].as_str().unwrap_or_default();
+    st.solo = tags::has_tag(prompt, "solo");
+    st.opus = tags::has_tag(prompt, "opus");
+    let ctx_nudge = if cfg.coordinator {
+        context_nudge(cfg, ev, &mut st)
+    } else {
+        None
+    };
     state::save_agent(session, COORDINATOR, &st);
 
     let mut parts = vec![];
+    parts.extend(ctx_nudge);
     if cfg.coordinator && !st.solo {
         parts.push(TURN_REMINDER.to_owned());
     }
@@ -866,7 +1030,9 @@ fn main_stop(cfg: &config::Config, session: &str) -> Option<Value> {
     st.nudged_soft = false;
     st.nudged_firm = false;
     st.pending_nudge = None;
+    st.turn_reads.clear();
     st.solo = false;
+    st.opus = false;
     state::save_agent(session, COORDINATOR, &st);
     // A card sent while the session was working: hand it over now, one per stop.
     if cfg.kanban
