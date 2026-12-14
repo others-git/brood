@@ -419,6 +419,12 @@ fn post_tool(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -> Op
             state::save_agent(session, COORDINATOR, &st);
         }
     }
+    if agent == COORDINATOR && !session.is_empty() {
+        let notices = state::take_notices(session);
+        if !notices.is_empty() {
+            parts.push(format!("brood notices:\n- {}", notices.join("\n- ")));
+        }
+    }
     let bash_cmd = ev["tool_input"]["command"].as_str().unwrap_or_default();
     if tool == "Bash"
         && !guard::merge_commands(bash_cmd, true).is_empty()
@@ -699,6 +705,48 @@ fn needs_status(ev: &Value) -> bool {
             .is_some_and(|m| !m.trim().is_empty() && !has_status(m))
 }
 
+/// One line on a finished agent: what it was, how many API calls, and what it cost in context.
+/// `None` if its transcript has no usage.
+fn finish_line(cfg: &config::Config, ev: &Value, agent: &str) -> Option<String> {
+    let path = std::path::Path::new(ev["agent_transcript_path"].as_str()?);
+    let u = transcript::usage(path)?;
+    if u.calls == 0 {
+        return None;
+    }
+    let meta = path.with_extension("meta.json");
+    let (label, mut kind) = crate::usage::agent_label(&meta, agent);
+    if kind.is_empty() {
+        kind = ev["agent_type"].as_str().unwrap_or_default().to_owned();
+    }
+    let what = if kind.is_empty() || kind == label {
+        label
+    } else {
+        format!("{label} ({kind})")
+    };
+    let mut line = format!(
+        "brood: {what} finished: {}, {} API calls, final context {}, cache read {}.",
+        crate::usage::models(&u),
+        u.calls,
+        crate::usage::tokens(u.context),
+        crate::usage::tokens(u.cache_read),
+    );
+    if cfg.agent_context_limit > 0 && u.context > cfg.agent_context_limit {
+        line += &format!(
+            " Over agent_context_limit ({}): messages to it will be refused; spawn a fresh agent for follow-ups.",
+            cfg.agent_context_limit
+        );
+    }
+    Some(line)
+}
+
+/// The agent is really finished (not sent back): tell the user now and queue the line for
+/// the coordinator's next hook. Never blocks, never restarts the agent.
+fn announce_finish(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -> Option<String> {
+    let line = finish_line(cfg, ev, agent)?;
+    state::push_notice(session, &line);
+    Some(line)
+}
+
 fn subagent_stop(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -> Option<Value> {
     let commands = state::commands_of(session, agent);
     let children = children_of(
@@ -710,7 +758,8 @@ fn subagent_stop(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -
     let last = ev["last_assistant_message"].as_str().unwrap_or_default();
     let no_status = needs_status(ev);
     if helpers.is_empty() && shells.is_empty() && left.is_empty() && !no_status {
-        return None;
+        let line = announce_finish(cfg, ev, session, agent)?;
+        return Some(json!({ "systemMessage": line }));
     }
     let mut st = state::load_agent(session, agent);
     if st.cleanup_blocks < cfg.cleanup_retries {
@@ -791,7 +840,11 @@ fn subagent_stop(cfg: &config::Config, ev: &Value, session: &str, agent: &str) -
     );
     state::push_notice(session, &notice);
     state::log(session, &format!("released {agent}: {}", notes.join("; ")));
-    Some(json!({ "systemMessage": format!("brood: subagent {agent}: {}.", notes.join("; ")) }))
+    let mut msg = format!("brood: subagent {agent}: {}.", notes.join("; "));
+    if let Some(line) = announce_finish(cfg, ev, session, agent) {
+        msg += &format!("\n{line}");
+    }
+    Some(json!({ "systemMessage": msg }))
 }
 
 /// Deliver queued notices (orphaned helpers etc.) to the coordinator.
@@ -1521,5 +1574,70 @@ mod tests {
         assert!(!chain_repeated(chain, &twice, &[chain.to_owned()]));
         let short = vec![two.to_owned(), two.to_owned()];
         assert!(!chain_repeated(two, &short, &[]));
+    }
+
+    fn agent_fixture(name: &str, ctx: u64) -> (std::path::PathBuf, Value) {
+        let dir = scratch(name);
+        let path = dir.join("agent-a1.jsonl");
+        let call = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","model":"claude-m","usage":{{"input_tokens":1,"cache_read_input_tokens":{ctx},"cache_creation_input_tokens":0,"output_tokens":3}}}}}}"#
+            )
+        };
+        std::fs::write(&path, [call("x"), call("x"), call("y")].join("\n")).unwrap();
+        std::fs::write(
+            dir.join("agent-a1.meta.json"),
+            r#"{"description":"fix the thing","agentType":"brood:implementer"}"#,
+        )
+        .unwrap();
+        let ev = json!({
+            "agent_transcript_path": path,
+            "agent_type": "brood:implementer",
+            "last_assistant_message": "STATUS: complete",
+        });
+        (dir, ev)
+    }
+
+    #[test]
+    fn finish_line_and_over_limit() {
+        let cfg = config::Config::default();
+        let (dir, ev) = agent_fixture("finish", 1000);
+        let l = finish_line(&cfg, &ev, "a1").unwrap();
+        assert_eq!(
+            l,
+            "brood: fix the thing (brood:implementer) finished: m, 2 API calls, final context 1.0k, cache read 2.0k."
+        );
+        let (dir2, ev2) = agent_fixture("finish-over", 200_000);
+        let l = finish_line(&cfg, &ev2, "a1").unwrap();
+        assert!(l.contains("Over agent_context_limit (150000)"), "{l}");
+        assert!(l.contains("spawn a fresh agent"), "{l}");
+        // No usage in the transcript: no line.
+        std::fs::write(dir.join("agent-a1.jsonl"), "{}").unwrap();
+        assert!(finish_line(&cfg, &ev, "a1").is_none());
+        let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(dir2));
+    }
+
+    #[test]
+    fn finish_is_announced_once_and_not_on_cleanup() {
+        let data = scratch("finish-state");
+        // Only this test touches the state dir, so nothing reads the variable concurrently.
+        unsafe { std::env::set_var("BROOD_DATA_DIR", &data) };
+        let cfg = config::Config::default();
+        let (dir, mut ev) = agent_fixture("finish-once", 1000);
+        // Sent back for a missing STATUS line: a block, no finish line, no notice.
+        ev["last_assistant_message"] = json!("done");
+        let out = subagent_stop(&cfg, &ev, "s1", "a1").unwrap();
+        assert_eq!(out["decision"], "block");
+        assert!(state::take_notices("s1").is_empty());
+        // The real finish: one line for the user, one notice for the coordinator.
+        ev["last_assistant_message"] = json!("STATUS: complete");
+        let out = subagent_stop(&cfg, &ev, "s1", "a1").unwrap();
+        assert!(out["systemMessage"].as_str().unwrap().contains("finished"));
+        assert!(out.get("decision").is_none());
+        let notices = state::take_notices("s1");
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].starts_with("brood: fix the thing"));
+        assert!(state::take_notices("s1").is_empty());
+        let _ = (std::fs::remove_dir_all(dir), std::fs::remove_dir_all(data));
     }
 }

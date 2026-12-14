@@ -12,6 +12,7 @@ mod procs;
 mod state;
 mod tags;
 mod transcript;
+mod usage;
 
 use clap::{Parser, Subcommand};
 
@@ -31,6 +32,11 @@ enum Cmd {
         /// Only list what would be killed.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Token usage of a session and its agents, from the transcripts.
+    Usage {
+        /// Session id (default: the current session, else the latest one of this directory's project).
+        session: Option<String>,
     },
     /// Show live processes that belong to Claude Code sessions.
     Ps,
@@ -127,6 +133,7 @@ fn main() {
             let t = transcript.or_else(|| std::env::var("BROOD_TRANSCRIPT").ok());
             std::process::exit(merge::run(&target, verify.as_deref(), t.as_deref()));
         }
+        Cmd::Usage { session } => std::process::exit(usage::run(session.as_deref())),
         Cmd::Ps => {
             for p in procs::all_session_procs() {
                 println!("{}\t{}\t{}", p.session, p.pid, p.cmd);

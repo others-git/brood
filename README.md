@@ -16,7 +16,7 @@ Claude Code plugin plus a Rust hook binary. The main session (coordinator) hands
 | `brood:implementer` | Sonnet | All |
 | `brood:reviewer` | Opus | Read, Grep, Glob, Bash |
 
-Reports start with `STATUS: complete|partial|blocked`, or the agent is sent back. Helpers: foreground only, max `max_helpers`. An agent ending with processes or helpers running is sent back `cleanup_retries` times, then cleaned up.
+Reports start with `STATUS: complete|partial|blocked`, or the agent is sent back. When an agent finishes, brood shows you and the coordinator one line: model, API calls, final context, cache read (plus a fresh-agent warning if it is over `agent_context_limit`). Helpers: foreground only, max `max_helpers`. An agent ending with processes or helpers running is sent back `cleanup_retries` times, then cleaned up.
 
 ## Nudged vs refused
 
@@ -105,6 +105,7 @@ Set `kanban = true` or `BROOD_KANBAN=1`. Cards are files `<project>/kanban/<colu
 | `brood hook` | Hook handler (Claude Code runs it) |
 | `brood gc [--dry-run]` | Stop dead sessions' processes, prune old state and dead locks |
 | `brood ps` | List session-tagged processes |
+| `brood usage [session]` | Token table for a session (default: current, else latest of this project): per agent API calls, average and final context, cache read, output |
 | `brood merge` | See Git safety |
 | `brood board [--url \| --rotate-token \| --ensure]` | Run the board, print URL, new token, or start detached |
 | `brood mcp` | Kanban MCP server (Claude Code runs it) |
